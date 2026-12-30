@@ -1,0 +1,87 @@
+diff --git a/redact.py b/redact.py
+index 06a66b3..91eafac 100644
+--- a/redact.py
++++ b/redact.py
+@@ -2,8 +2,8 @@ import copy
+ import re
+ 
+ EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+-BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._-]+")
+-SENSITIVE_HEADERS = {"Authorization", "Cookie", "X-Api-Key"}
++BEARER_RE = re.compile(r"\bBearer\s+[^\s\"',;}]+", re.IGNORECASE)
++SENSITIVE_HEADERS = {"authorization", "cookie", "x-api-key"}
+ 
+ 
+ def _mask_text(value: str) -> str:
+@@ -11,17 +11,22 @@ def _mask_text(value: str) -> str:
+     return BEARER_RE.sub("Bearer [REDACTED]", masked)
+ 
+ 
+-def redact_event(event: dict) -> dict:
+-    """Scrub emails, Bearer tokens, and sensitive headers from an error event."""
+-    cleaned = copy.deepcopy(event)
+-
+-    if isinstance(cleaned.get("message"), str):
+-        cleaned["message"] = _mask_text(cleaned["message"])
++def _scrub(value):
++    if isinstance(value, str):
++        return _mask_text(value)
++    if isinstance(value, list):
++        return [_scrub(item) for item in value]
++    if isinstance(value, dict):
++        out = {}
++        for key, item in value.items():
++            if isinstance(key, str) and key.lower() in SENSITIVE_HEADERS:
++                out[key] = "[REDACTED]"
++            else:
++                out[key] = _scrub(item)
++        return out
++    return copy.deepcopy(value)
+ 
+-    headers = cleaned.get("headers")
+-    if isinstance(headers, dict):
+-        for key in list(headers.keys()):
+-            if key in SENSITIVE_HEADERS:
+-                headers[key] = "[REDACTED]"
+ 
+-    return cleaned
++def redact_event(event: dict) -> dict:
++    """Scrub emails, Bearer tokens, and sensitive header dict keys at any dict/list depth."""
++    return _scrub(event)
+diff --git a/tests/test_redact.py b/tests/test_redact.py
+index c14ecc3..c234387 100644
+--- a/tests/test_redact.py
++++ b/tests/test_redact.py
+@@ -20,6 +20,32 @@ class RedactEventTests(unittest.TestCase):
+         result = redact_event(event)
+         self.assertEqual(result["message"], "Login failed for [EMAIL]")
+ 
++    def test_masks_nested_lowercase_headers_and_body_email(self):
++        event = {
++            "message": "401 from gateway",
++            "request": {
++                "headers": {
++                    "authorization": "Basic dXNlcjpwYXNz",
++                    "x-api-key": "demo_key_98765",
++                },
++                "body": "User bob@example.com failed",
++            },
++        }
++        result = redact_event(event)
++        self.assertEqual(result["request"]["headers"]["authorization"], "[REDACTED]")
++        self.assertEqual(result["request"]["headers"]["x-api-key"], "[REDACTED]")
++        self.assertEqual(result["request"]["body"], "User [EMAIL] failed")
++
++    def test_masks_base64_and_lowercase_bearer_tokens(self):
++        self.assertEqual(
++            redact_event({"message": "Bearer abc/def+demo=="})["message"],
++            "Bearer [REDACTED]",
++        )
++        self.assertEqual(
++            redact_event({"events": [{"note": "bearer demo123"}]})["events"][0]["note"],
++            "Bearer [REDACTED]",
++        )
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
